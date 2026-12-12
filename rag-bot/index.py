@@ -3,7 +3,6 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import Chroma
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
-from sentence_transformers import SentenceTransformer
 from utils.ingestion import process_directory
 
 # Suppress ChromaDB telemetry noise
@@ -21,6 +20,7 @@ class LocalEmbeddings(Embeddings):
     is incompatible with newer PyTorch versions (meta tensor issue).
     """
     def __init__(self, model_name: str):
+        from sentence_transformers import SentenceTransformer
         self.model = SentenceTransformer(model_name, device="cpu")
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
@@ -38,98 +38,39 @@ def get_embeddings():
         _cached_embeddings = LocalEmbeddings(model_name=EMBEDDING_MODEL_NAME)
     return _cached_embeddings
 
-def build_vector_store(data_directory="./data"):
-    # Release any cached vectorstore locks and explicitly close the client connections
-    import sys
-    if 'query' in sys.modules:
-        q_mod = sys.modules['query']
-        if hasattr(q_mod, '_cached_vectorstore') and q_mod._cached_vectorstore is not None:
-            print("[RAG Bot] Closing cached vectorstore client...")
-            try:
-                if hasattr(q_mod._cached_vectorstore, '_client') and hasattr(q_mod._cached_vectorstore._client, 'close'):
-                    q_mod._cached_vectorstore._client.close()
-            except Exception as e:
-                print(f"[RAG Bot] Error closing client: {e}")
-            q_mod._cached_vectorstore = None
-            
-    import gc
-    gc.collect()
+def build_vector_store(data_directory="./data", *, session=False, skipped=None):
+    """Keep web collections separate from the persistent local CLI index."""
+    from uuid import uuid4
 
-    # Reset/clear existing vector database using the Chroma API first to avoid file-locking / DBMOVED errors.
-    # If the database directory exists, we delete the collection to empty it, rather than deleting the SQLite file from disk.
-    if os.path.exists(CHROMA_DB_DIR):
-        print(f"Clearing existing database at {CHROMA_DB_DIR}...")
-        try:
-            # We initialize a temporary vector store using the existing database and delete the collection.
-            # This resets the data without moving/deleting SQLite files that may be open in other threads.
-            temp_db = Chroma(
-                persist_directory=CHROMA_DB_DIR,
-                embedding_function=get_embeddings()
-            )
-            temp_db.delete_collection()
-            if hasattr(temp_db, '_client') and hasattr(temp_db._client, 'close'):
-                temp_db._client.close()
-            print("Successfully cleared collection using Chroma API.")
-        except Exception as e:
-            print(f"Warning: Could not clear database using Chroma API: {e}. Falling back to folder deletion.")
-            # Fallback to rmtree if the Chroma API deletion fails
-            import shutil
-            try:
-                shutil.rmtree(CHROMA_DB_DIR)
-            except Exception as re:
-                print(f"Warning: Fallback rmtree also failed: {re}")
-
-    print("Reading documents from /data...")
-    raw_docs = process_directory(data_directory)
-    if not raw_docs:
-        print("No documents found to process. Please put files into /data.")
-        return None
-    
-    # Chunking strategy
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=200,
-        separators=["\n\n", "\n", ".", " ", ""]
-    )
-    
-    import json
+    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
     docs = []
-    scanned_files = []
-    for filename, text in raw_docs:
-        if not text.strip():
-            scanned_files.append(filename)
-            continue
-        chunks = text_splitter.split_text(text)
-        for i, chunk in enumerate(chunks):
-            doc = Document(page_content=chunk, metadata={"source": filename, "chunk": i})
-            docs.append(doc)
-            
-    # Embed and Store in Vector DB
+    for filename, page, text in process_directory(data_directory, skipped):
+        for i, chunk in enumerate(splitter.split_text(text)):
+            metadata = {"source": filename, "chunk": i}
+            if page is not None:
+                metadata["page"] = page
+            docs.append(Document(page_content=chunk, metadata=metadata))
+    if not docs:
+        return None
+
     embeddings = get_embeddings()
-    print(f"Embedding {len(docs)} chunks locally using {EMBEDDING_MODEL_NAME}...")
-    
-    vectorstore = Chroma.from_documents(
-        documents=docs,
-        embedding=embeddings,
-        persist_directory=CHROMA_DB_DIR
-    )
-    vectorstore.persist()
-    
-    # Close the vectorstore client to release SQLite locks immediately
-    try:
-        if hasattr(vectorstore, '_client') and hasattr(vectorstore._client, 'close'):
-            vectorstore._client.close()
-    except Exception as e:
-        print(f"Warning closing database client after indexing: {e}")
-    
-    # Save scanned/empty file warnings
-    os.makedirs(CHROMA_DB_DIR, exist_ok=True)
-    warnings_path = os.path.join(CHROMA_DB_DIR, "scanned_warnings.json")
-    with open(warnings_path, "w", encoding="utf-8") as f:
-        json.dump(scanned_files, f, indent=4)
-        
-    print(f"Vector DB successfully updated and saved in {CHROMA_DB_DIR}.")
-    return vectorstore
+    if session:
+        db = Chroma(collection_name="session_" + uuid4().hex,
+                    embedding_function=embeddings)
+        try:
+            db.add_documents(docs)
+        except Exception:
+            db.delete_collection()
+            raise
+        return db
+    if os.path.isdir(CHROMA_DB_DIR):
+        Chroma(persist_directory=CHROMA_DB_DIR, embedding_function=embeddings).delete_collection()
+    return Chroma.from_documents(docs, embedding=embeddings, persist_directory=CHROMA_DB_DIR)
+
 
 if __name__ == "__main__":
-    build_vector_store()
+    skipped = []
+    db = build_vector_store(skipped=skipped)
+    print("Index built." if db is not None else "No readable documents.")
+    if skipped:
+        print("Skipped:", skipped)
