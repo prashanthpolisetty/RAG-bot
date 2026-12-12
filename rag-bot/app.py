@@ -1,8 +1,12 @@
 import streamlit as st
-from query import ask_question
-from index import build_vector_store
 import os
-import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from weakref import finalize
+from dotenv import load_dotenv
+from grounding import STARTERS
+
+load_dotenv()
 
 # Set up page configurations
 st.set_page_config(page_title="RAG Pipeline Bot", page_icon="🤖", layout="centered")
@@ -69,167 +73,117 @@ st.markdown("""
 
 # ----------------- Caching & Core Functions -----------------
 
-@st.cache_data(show_spinner=False)
-def get_cached_answer(query_text: str):
-    """Cached query execution to prevent duplicate LLM calls."""
-    return ask_question(query_text)
+class SessionIndex:
+    """Release the private collection when Streamlit releases this session."""
+    def __init__(self, db):
+        self.db = db
+        self.close = finalize(self, db.delete_collection)
+        self.files = sorted({m["source"] for m in db.get(include=["metadatas"])["metadatas"]})
+        self.answers = {}
 
-# ----------------- Sidebar -----------------
+
+def build_uploads(uploads):
+    from index import build_vector_store
+
+    skipped = []
+    with TemporaryDirectory() as directory:
+        for upload in uploads:
+            name = Path(upload.name).name
+            target = Path(directory) / name
+            if not name or name.startswith(".") or target.exists():
+                raise ValueError("Use distinct, visible filenames.")
+            target.write_bytes(upload.getbuffer())
+        db = build_vector_store(directory, session=True, skipped=skipped)
+    return SessionIndex(db) if db is not None else None, skipped
+
+
+state = st.session_state
+state.setdefault("messages", [])
+state.setdefault("uploader_key", 0)
+current = state.get("current")
+configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
 
 with st.sidebar:
-    st.markdown("## ⚙️ Configuration")
-    
-    # Show active knowledge base files
-    st.markdown("### 📚 Loaded Documents")
-    data_dir = "./data"
-    indexed_files = []
-    if os.path.exists(data_dir):
-        indexed_files = [f for f in os.listdir(data_dir) if os.path.isfile(os.path.join(data_dir, f))]
-        
-    if indexed_files:
-        for file in indexed_files:
-            st.markdown(f"<div class='doc-card'>📄 {file}</div>", unsafe_allow_html=True)
+    st.header("Documents")
+    if current:
+        for name in current.files:
+            st.text(name)
     else:
-        st.info("No documents pre-loaded. Please upload files below.")
-        
-    st.markdown("---")
-    st.markdown("### 📤 Upload New Documents")
-    
-    # Track a dynamic key to reset the file uploader after successful ingestion
-    if "uploader_key" not in st.session_state:
-        st.session_state.uploader_key = 0
-
-    uploaded_files = st.file_uploader(
-        "Upload PDF, TXT, DOCX, or Image files",
-        accept_multiple_files=True,
-        type=['txt', 'pdf', 'docx', 'png', 'jpg', 'jpeg'],
-        label_visibility="collapsed",
-        key=f"uploader_{st.session_state.uploader_key}"
+        st.info("Upload files and build the index to start.")
+    for name in state.get("skipped", []):
+        st.warning(f"No readable text or extraction failed — {name}")
+    uploads = st.file_uploader(
+        "Select documents", accept_multiple_files=True,
+        type=["txt", "pdf", "docx", "png", "jpg", "jpeg"],
+        key=f"uploader_{state.uploader_key}",
     )
-    
-    if st.button("Build Vector Index", use_container_width=True):
-        if not os.path.exists("./data"):
-            os.makedirs("./data")
-            
-        if uploaded_files:
-            # Save uploaded files into /data directory
-            for file in uploaded_files:
-                file_path = os.path.join(".", "data", file.name)
-                with open(file_path, "wb") as f:
-                    f.write(file.getbuffer())
-                    
-        with st.spinner("Processing documents and updating ChromaDB..."):
+    st.caption("Each build replaces this session’s files and chat. Select all files to use together.")
+    if st.button("Build Vector Index", disabled=not uploads, use_container_width=True):
+        with st.spinner("Extracting text and building the index…"):
             try:
-                db = build_vector_store()
-                if db is not None:
-                    # Clear query cache and reset conversation on database rebuild
-                    st.cache_data.clear()
-                    st.session_state.messages = []
-                    st.session_state.uploader_key += 1  # Increment key to reset the file uploader widget
-                    st.success("Database successfully updated and re-indexed!")
-                    st.rerun()
+                new_index, skipped = build_uploads(uploads)
+            except Exception:
+                st.error("Indexing failed. Check filenames, file contents and model availability.")
+            else:
+                if new_index is None:
+                    st.error("No readable text found. Check the files and OCR settings.")
                 else:
-                    st.error("No documents were found or successfully processed.")
-            except Exception as e:
-                st.error(f"Error indexing: {e}")
-
-    # Display warnings for scanned PDF files
-    warnings_path = "./vectordb/scanned_warnings.json"
-    if os.path.exists(warnings_path):
-        try:
-            with open(warnings_path, "r", encoding="utf-8") as f:
-                scanned_files = json.load(f)
-            if scanned_files:
-                st.warning(
-                    "⚠️ **Scanned Files (No Text)**\n\n"
-                    "The following files need OCR to be readable:\n\n" +
-                    "\n".join([f"- *{sf}*" for sf in scanned_files])
-                )
-        except Exception:
-            pass
-
-    st.markdown("---")
-    if st.button("Clear Chat History", use_container_width=True):
-        st.session_state.messages = []
+                    state.current = new_index
+                    state.skipped = skipped
+                    state.messages = []
+                    state.uploader_key += 1
+                    st.rerun()
+    if st.button("Clear Chat History", disabled=not state.messages, use_container_width=True):
+        state.messages = []
+        current.answers.clear()
         st.rerun()
 
-# ----------------- Main Chat Window -----------------
+st.markdown("<h1 class='title-text'>Document RAG Chatbot</h1>", unsafe_allow_html=True)
+st.caption("Ask about your indexed files. Expand an answer to check its supporting text.")
+if not configured:
+    st.warning("Set GEMINI_API_KEY in Streamlit secrets or a local .env file to enable answers.")
 
-# Header Section
-st.markdown("<h1 class='title-text'>🤖 Document RAG Chatbot</h1>", unsafe_allow_html=True)
-st.markdown("<p class='subtitle-text'>Ask questions and get answers directly sourced from your textbook or notes. Chat history is saved until you close the tab.</p>", unsafe_allow_html=True)
 
-# Check if Gemini API key is configured
-api_key_configured = os.environ.get("GEMINI_API_KEY") or (
-    os.path.exists(".env") and "GEMINI_API_KEY" in open(".env").read()
-)
-
-if not api_key_configured:
-    st.warning("⚠️ **GEMINI_API_KEY is missing.** Please set it in your Streamlit Cloud Secrets or local `.env` file to enable querying.")
-
-# Initialize chat history in session state
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-# Display welcome message if no conversation has started
-if not st.session_state.messages:
-    with st.chat_message("assistant"):
-        st.markdown(
-            "Hello! I am your RAG Q&A chatbot. 📚\n\n"
-            "I will answer your questions using the documents loaded in the sidebar. "
-            "How can I help you study today?"
-        )
-
-# Display chat messages from history on rerun
-for message in st.session_state.messages:
+def render(message):
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
-        if "sources" in message and message["sources"]:
-            with st.expander("🔍 View Sources Cited"):
-                for i, src in enumerate(message["sources"]):
-                    st.markdown(f"**Chunk {i+1} from `{src['source']}` (Chunk {src['chunk']})**")
-                    st.info(src['content'])
+        if message.get("sources"):
+            with st.expander("Supporting passages"):
+                for source in message["sources"]:
+                    location = source["source"]
+                    if "page" in source:
+                        location += f" · Page {source['page']}"
+                    st.text(location)
+                    st.info(source["content"])
 
-# Helper function to trigger queries programmatically (for suggested questions)
-def handle_user_query(prompt):
-    # Add user message to history
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    
-    # Show user message in chat
-    with st.chat_message("user"):
-        st.markdown(prompt)
-        
-    # Get answer from backend
-    with st.chat_message("assistant"):
-        with st.spinner("Searching document context and generating answer..."):
-            answer, sources = get_cached_answer(prompt)
-            st.markdown(answer)
-            if sources:
-                with st.expander("🔍 View Sources Cited"):
-                    for i, src in enumerate(sources):
-                        st.markdown(f"**Chunk {i+1} from `{src['source']}` (Chunk {src['chunk']})**")
-                        st.info(src['content'])
-            
-            # Save assistant response to history
-            st.session_state.messages.append({"role": "assistant", "content": answer, "sources": sources})
 
-# Suggested Questions Panel (only shown when conversation is empty)
-if len(st.session_state.messages) <= 0:
-    st.markdown("### 💡 Try Asking:")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        if st.button("📌 Summarize Unit 1", use_container_width=True):
-            handle_user_query("Give me a comprehensive summary of Unit 1.")
-            st.rerun()
-    with col2:
-        if st.button("📌 What is IoT?", use_container_width=True):
-            handle_user_query("What is the definition of Internet of Things (IoT)?")
-            st.rerun()
-    with col3:
-        if st.button("📌 Explain TCP/IP Protocol Suite", use_container_width=True):
-            handle_user_query("Explain the layers and protocols of the TCP/IP suite.")
-            st.rerun()
+for message in state.messages:
+    render(message)
 
-# React to user input
-if user_input := st.chat_input("Ask a question about your documents..."):
-    handle_user_query(user_input)
+ready = current is not None and configured
+prompt = None
+if ready and not state.messages:
+    st.subheader("Explore your files")
+    for column, (label, question) in zip(st.columns(len(STARTERS)), STARTERS.items()):
+        if column.button(label, help=question, use_container_width=True):
+            prompt = question
+typed = st.chat_input("Ask about the indexed files", disabled=not ready)
+if ready and (typed or prompt):
+    from query import ask_question
+
+    question = (typed or prompt).strip()
+    if question:
+        user = {"role": "user", "content": question}
+        render(user)
+        with st.spinner("Checking your files…"):
+            if question in current.answers:
+                answer, sources = current.answers[question]
+            else:
+                try:
+                    answer, sources = ask_question(question, current.db)
+                except Exception:
+                    answer, sources = "Search failed. Rebuild the index and try again.", []
+                if sources:
+                    current.answers[question] = (answer, sources)
+        state.messages.extend([user, {"role": "assistant", "content": answer, "sources": sources}])
+        st.rerun()
