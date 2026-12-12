@@ -23,3 +23,10 @@ chroma_db/
 # OS
 .DS_Store
 Thumbs.db
+
+# Additional secret protection
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
