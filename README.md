@@ -57,10 +57,9 @@ The system follows a standard RAG workflow optimized for high efficiency:
 
 ### 6. Environment Variables
 This project requires one API key to utilize the Gemini LLM for answering queries.
-Rename the provided `.env.example` file to `.env` and configure your key inside.
-**CRITICAL**: *Never commit your `.env` file to Git. Ensure `.gitignore` is active.*
+Copy `rag-bot/.env.example` to `rag-bot/.env` and configure your key locally using Google AI Studio. Never commit or share your actual API key. For Streamlit deployments, configure the key through the hosting platform's secret settings.
 ```env
-GEMINI_API_KEY=<YOUR_API_KEY>
+GEMINI_API_KEY=
 ```
 
 ### 7. Example Queries
