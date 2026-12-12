@@ -1,9 +1,6 @@
 import os
 import argparse
 from dotenv import load_dotenv
-import google.generativeai as genai
-from langchain_community.vectorstores import Chroma
-from index import get_embeddings, CHROMA_DB_DIR
 
 load_dotenv()
 
@@ -32,6 +29,7 @@ _available_models = []  # populated on first call
 def configure_genai():
     """Configure the official Google Generative AI SDK."""
     global _genai_configured
+    import google.generativeai as genai
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("GEMINI_API_KEY is not set in your .env file!")
@@ -42,6 +40,7 @@ def configure_genai():
 def get_working_model() -> str:
     """Find the first Gemini model available for this API key."""
     global _working_model, _available_models
+    import google.generativeai as genai
     if _working_model:
         return _working_model
 
@@ -64,7 +63,7 @@ def get_working_model() -> str:
             _working_model = _available_models[0]
             return _working_model
     except Exception as e:
-        print(f"[RAG Bot] Could not list models: {e}")
+        print("[RAG Bot] Model discovery unavailable.")
 
     # Hard fallback
     _working_model = "gemini-2.0-flash"
@@ -73,8 +72,9 @@ def get_working_model() -> str:
 
 
 def call_gemini(prompt_text: str) -> str:
-    """Call Gemini using the official SDK. Cycles through all models on errors before Ollama fallback."""
+    """Call Gemini using the official SDK. Tries two models on errors before Ollama fallback."""
     global _working_model, _available_models
+    import google.generativeai as genai
     if not _genai_configured:
         configure_genai()
 
@@ -91,13 +91,12 @@ def call_gemini(prompt_text: str) -> str:
     if _working_model and _working_model in ordered:
         ordered = [_working_model] + [m for m in ordered if m != _working_model]
 
-    last_error = None
-    for model_name in ordered:
+    for model_name in ordered[:2]:
         try:
             model = genai.GenerativeModel(model_name)
             response = model.generate_content(
                 prompt_text,
-                generation_config=genai.GenerationConfig(temperature=0.0)
+                generation_config={"temperature": 0.0, "response_mime_type": "application/json"}
             )
             _working_model = model_name  # Cache the model that worked
             return response.text
@@ -105,15 +104,14 @@ def call_gemini(prompt_text: str) -> str:
             err_str = str(e)
             # If it's a hard API key validation issue, raise it immediately
             if "key" in err_str.lower() and ("valid" in err_str.lower() or "invalid" in err_str.lower() or "not found" in err_str.lower()):
-                raise Exception(f"Gemini API key error: {err_str}")
+                raise ValueError("Check Gemini configuration.")
                 
-            print(f"[RAG Bot] Error on model '{model_name}': {err_str}. Trying next model...")
-            last_error = err_str
+            print("[RAG Bot] Trying the next model.")
             _working_model = None
             continue  # Try next model
 
-    # All Gemini models exhausted — try Ollama
-    print("[RAG Bot] All Gemini models rate-limited, trying local Ollama fallback...")
+    # Gemini attempts exhausted — try Ollama
+    print("[RAG Bot] Gemini unavailable, trying local Ollama fallback...")
     return call_ollama(prompt_text)
 
 
@@ -132,7 +130,7 @@ def call_ollama(prompt_text: str) -> str:
                 result = response.json().get("response", "").strip()
                 if result:
                     print(f"[RAG Bot] Answered via local Ollama model: {model}")
-                    return f"[Answered by local model: {model}]\n\n{result}"
+                    return result
         except Exception:
             continue
     raise Exception(
@@ -143,97 +141,36 @@ def call_ollama(prompt_text: str) -> str:
     )
 
 
-def generate_queries(original_query: str) -> list[str]:
-    """Generate 2 alternative search keywords/phrases using Gemini to expand the search scope."""
-    prompt = f"""You are a search query expansion assistant.
-Given the user's search query, output exactly two alternative search terms, conceptual keywords, or synonyms that are likely to appear in related documents.
-Output ONLY the alternative search queries, one per line. Do not number them, and do not add any extra text or conversational filler.
+def ask_question(query: str, db=None):
+    from grounding import STARTERS, sample_files, prompt_for, parse_answer, REFUSAL
 
-User query: "{original_query}"
-"""
+    if db is None:
+        from index import CHROMA_DB_DIR, get_embeddings, Chroma
+        if not os.path.isdir(CHROMA_DB_DIR):
+            return "Build the vector index first.", []
+        db = Chroma(persist_directory=CHROMA_DB_DIR, embedding_function=get_embeddings())
+    sampled = False
+    if query in STARTERS.values():
+        passages, sampled = sample_files(db)
+    else:
+        passages = [(doc.page_content, doc.metadata) for doc in db.similarity_search(query, k=8)]
+    if not passages:
+        return REFUSAL, []
     try:
-        response_text = call_gemini(prompt)
-        queries = [original_query]
-        for line in response_text.strip().split("\n"):
-            cleaned = line.strip().strip("-*•").strip().strip('"').strip()
-            if cleaned and cleaned.lower() != original_query.lower():
-                queries.append(cleaned)
-        return list(dict.fromkeys(queries))[:3]
-    except Exception as e:
-        print(f"[RAG Bot] Query expansion failed: {e}")
-        return [original_query]
-
-
-_cached_vectorstore = None
-
-
-def ask_question(query: str):
-    global _cached_vectorstore
-    if not os.path.exists(CHROMA_DB_DIR):
-        return "Error: Database is missing. Please click 'Build Vector Index' first.", []
-
-    if _cached_vectorstore is None:
-        _cached_vectorstore = Chroma(
-            persist_directory=CHROMA_DB_DIR,
-            embedding_function=get_embeddings()
-        )
-
-    # Multi-query expansion to capture conceptually related chunks
-    expanded_queries = generate_queries(query)
-    print(f"[RAG Bot] Expanded queries for search: {expanded_queries}")
-
-    retriever = _cached_vectorstore.as_retriever(search_kwargs={"k": 8})
-    all_docs = []
-    seen_contents = set()
-
-    for eq in expanded_queries:
-        docs = retriever.invoke(eq)
-        for doc in docs:
-            content_hash = doc.page_content.strip()
-            if content_hash not in seen_contents:
-                seen_contents.add(content_hash)
-                all_docs.append(doc)
-
-    if not all_docs:
-        return "I cannot answer this based on the provided documents (No relevant data found).", []
-
-    context_text = "\n\n---\n\n".join([doc.page_content for doc in all_docs])
-
-    formatted_prompt = f"""You are an AI assistant for a local Document Q&A Bot.
-Answer the question below based ONLY on the provided Context.
-If the context does not contain the answer, simply write: 'I cannot answer this based on the provided documents.'
-Do not rely on your general knowledge.
-
-Formatting Instructions (for successful answers):
-- Provide a clear, easy-to-understand explanation using simple analogies where helpful.
-- Structure your answer with bullet points and bold key terms to make it easily explainable.
-- Keep the language engaging, educational, and structured (e.g. Definition, How it works, Details).
-
-Context:
-{context_text}
-
-Question:
-{query}
-"""
-
-    try:
-        answer = call_gemini(formatted_prompt)
-    except Exception as e:
-        answer = f"Error: {str(e)}"
-
-    sources = [{"source": doc.metadata.get("source"), "chunk": doc.metadata.get("chunk"), "content": doc.page_content} for doc in all_docs]
+        answer, sources = parse_answer(call_gemini(prompt_for(query, passages)), passages)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return "Could not verify the response. Check model settings and retry.", []
+    except Exception:
+        return "Generation unavailable. Please retry later.", []
+    if sampled and sources:
+        answer = "Based on selected excerpts only.\n\n" + answer
     return answer, sources
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Query the RAG Bot via CLI")
-    parser.add_argument("--query", type=str, required=True, help="Your question")
-    args = parser.parse_args()
-
-    print(f"\nLooking up Context for the Question: '{args.query}'...")
-    answer, sources = ask_question(args.query)
-
-    print(f"\n### ANSWER ###\n{answer}\n")
-    print("### CITATIONS ###")
-    for source in set([s["source"] for s in sources]):
-        print(f"- {source}")
+    parser = argparse.ArgumentParser(description="Query the local document index")
+    parser.add_argument("--query", required=True)
+    answer, sources = ask_question(parser.parse_args().query)
+    print(answer)
+    for source in sources:
+        print(source["source"], source.get("page", ""), source["content"])
