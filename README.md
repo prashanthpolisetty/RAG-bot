@@ -71,3 +71,8 @@ python query.py --query "What dates appear in the document?"
 ## Tests
 
 Run `python -m unittest -v` from `rag-bot/`. The tests use synthetic files and simulated model replies. They do not require a live API key. For a live check, upload two documents with different values, compare them, inspect the cited pages and ask about an absent fact. Check that a refusal shows no sources.
+
+
+## Informal retrieval check
+
+Approximately 30–40 queries were tested, with results judged against the content retrieved from the vector store for each query. Exact paired counts and scoring criteria are not documented here, so this is not a reproducible accuracy benchmark.
